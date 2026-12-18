@@ -5,6 +5,7 @@ Run from project root:
   python3 cprt/scripts/finalize_stage1.py --model-threshold 0.4      # more lenient
 """
 import argparse, pandas as pd
+from pathlib import Path
 p = argparse.ArgumentParser()
 p.add_argument("--pred", default="outputs/stage1_v2/stage1_predictions.csv")
 p.add_argument("--model-threshold", type=float, default=0.5)
@@ -13,6 +14,14 @@ p.add_argument("--out", default="outputs/stage1_final.csv")
 a = p.parse_args()
 
 d = pd.read_csv(a.pred)
+required = {"op_id", "subject_id", "silver_label", "p_oof"}
+if not required.issubset(d.columns) or d[list(required)].isna().any().any():
+    raise ValueError("Complete OOF prediction file required")
+if d.op_id.duplicated().any() or not d.p_oof.between(0, 1).all() or not d.silver_label.isin([0, 1]).all():
+    raise ValueError("Invalid or duplicate predictions")
+if not 0 <= a.model_threshold <= 1:
+    raise ValueError("Threshold must be within [0, 1]")
+Path(a.out).parent.mkdir(parents=True, exist_ok=True)
 rules = d.silver_label == 1
 n = len(d)
 gold = pd.read_csv(a.gold)[["op_id", "gold_label"]] if a.gold else None

@@ -16,7 +16,8 @@ p.add_argument("--data-dir", default=".")
 p.add_argument("--labels", default="silver_labels_v3.csv.gz")
 p.add_argument("--gold", default="", help="optional gold file (.xlsx/.xltx/.csv) with op_id, gold_label")
 p.add_argument("--no-meds", action="store_true", help="drop medication features (leakage ablation)")
-p.add_argument("--target-recall", type=float, default=0.90)
+p.add_argument("--target-recall", type=float, default=0.95)
+p.add_argument("--hybrid-threshold", type=float, default=0.5)
 p.add_argument("--out", default="outputs/stage1")
 a = p.parse_args()
 D = lambda f: os.path.join(a.data_dir, f)
@@ -44,11 +45,16 @@ if "icd10_pcs" in ops:  # procedure family = first 3 chars (section/body system/
 
 # pre-op window: keep events before OR-in (same subject time base in INSPIRE)
 def preop(df):
-    if "chart_time" in df and "orin_time" in ops:
-        m = df.merge(ops[["op_id", "subject_id", "orin_time"]], on="subject_id")
-        return m[m["chart_time"] < m["orin_time"]]
-    print("WARN: no chart_time/orin_time -> using all-time events")
-    return df.merge(ops[["op_id", "subject_id"]], on="subject_id")
+    if "op_id" in df.columns:
+        raise ValueError("Event table already has op_id: explicitly verify operation linkage before joining")
+    for name, table, columns in (("events", df, ["subject_id", "chart_time"]),
+                                  ("operations", ops, ["op_id", "subject_id", "orin_time"])):
+        if any(c not in table for c in columns):
+            raise ValueError(f"Missing required identifiers/timing in {name}")
+        if table[columns].isna().any().any():
+            raise ValueError(f"Missing identifiers/timestamps in {name}; all-time fallback prohibited")
+    m = df.merge(ops[["op_id", "subject_id", "orin_time"]], on="subject_id")
+    return m.loc[m["chart_time"] < m["orin_time"]].copy()
 
 # ---------- lab features: min/max/last/count per item ----------
 L = preop(lab)
@@ -98,10 +104,13 @@ clf.fit(X.iloc[tr][feat], y[tr], eval_set=[(X.iloc[va][feat], y[va])], verbose=F
 
 # ---------- operating point: highest threshold with val recall >= target ----------
 pv = clf.predict_proba(X.iloc[va][feat])[:, 1]
-thr = 0.5
+thr = None
 for t in np.linspace(0.99, 0.01, 99):
     if ((pv >= t) & (y[va] == 1)).sum() / max((y[va] == 1).sum(), 1) >= a.target_recall:
         thr = float(t); break
+
+if thr is None:
+    raise ValueError("No searched threshold achieves target validation recall")
 
 def report(name, yt, pr):
     tn, fp, fn, tp = confusion_matrix(yt, (pr >= thr).astype(int), labels=[0, 1]).ravel()
@@ -124,9 +133,12 @@ for f_tr, f_te in folds:
     m.fit(X.iloc[f_tr][feat], y[f_tr], verbose=False)
     poof[f_te] = m.predict_proba(X.iloc[f_te][feat])[:, 1]
 res["oof_vs_silver"] = report("OOF vs silver (all cases)", y, poof)
-hidden = int(((y == 0) & (poof >= 0.5)).sum())
-print(f"silver-negative but model p>=0.50 (possible hidden/undercoded disease): {hidden}")
+hidden = int(((y == 0) & (poof >= a.hybrid_threshold)).sum())
+print(f"additional rule-negative model flags at hybrid threshold (unadjudicated): {hidden}")
 res["silver_neg_high_p"] = hidden
+res["hybrid_threshold"] = a.hybrid_threshold
+res["target_validation_recall"] = a.target_recall
+res["oof_tuning_limitation"] = "OOF excludes patients from fitting, but shared boosting-round selection is not nested; exploratory estimate"
 
 # ---------- optional gold evaluation (uses OOF -> no train-set optimism) ----------
 if a.gold:
@@ -140,8 +152,9 @@ if a.gold:
 
 # ---------- save ----------
 clf.save_model(f"{a.out}/stage1_xgb.json")
-pd.DataFrame({"op_id": X["op_id"], "subject_id": X["subject_id"], "p_cardiopulm": pall, "p_oof": poof,
-              "stage1_positive": (poof >= thr).astype(int), "silver_label": y}).to_csv(f"{a.out}/stage1_predictions.csv", index=False)
+pd.DataFrame({"op_id": X["op_id"], "subject_id": X["subject_id"], "p_development_model": pall, "p_oof": poof,
+              "model_positive": (poof >= thr).astype(int),
+              "stage1_positive": ((y == 1) | (poof >= a.hybrid_threshold)).astype(int), "silver_label": y}).to_csv(f"{a.out}/stage1_predictions.csv", index=False)
 pd.Series(clf.get_booster().get_score(importance_type="gain")).sort_values(ascending=False).to_csv(f"{a.out}/feature_importance_gain.csv", header=["gain"])
 json.dump(res, open(f"{a.out}/metrics.json", "w"), indent=2, default=float)
 print(f"\nthreshold={thr:.2f}  saved -> {a.out}/")

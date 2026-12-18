@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field, ConfigDict
 
-RULES_VERSION = "jev-1.3.0 (ACC/AHA 2024 + local low-risk exception)"
+RULES_VERSION = "jev-1.3.1-review (research correction; not clinically revalidated)"
 DAY = 1440  # INSPIRE times are in minutes
 
 # ============================================================================
@@ -79,7 +79,7 @@ R = {
  "R5":  ("Step 3", "Recent cardiac arrest (I46 <=30 d)", "1", "Urgent cardiology + MDT: defer surgery"),
  "R2":  ("Step 3", "Unstable arrhythmia (I44/I47/I48/I49 <=30 d + acute treatment or K+ derangement)", "1", "Urgent cardiology/EP + MDT: defer surgery"),
  "R3":  ("Step 3", "Decompensated HF (I50 <=30 d + very high BNP/NT-proBNP or loop diuretic <=7 d)", "1", "Urgent cardiology/HF + MDT: defer surgery"),
- "R4":  ("Modifier", "Recent stroke/TIA, ischemic or hemorrhagic (I60-I64/G45 <=90 d), elective unrelated surgery", "1", "Delay elective surgery >=3 months after event"),
+ "R4":  ("Modifier", "Recent stroke/TIA, ischemic or hemorrhagic (I60-I64/G45 <=90 d), elective unrelated surgery", "2a", "Consider delay of elective surgery >=3 months after event; multidisciplinary assessment"),
  "R4t": ("Modifier", "Recent stroke/TIA + malignancy (time-sensitive surgery)", "1", "MDT shared decision on timing (delay vs cancer progression)"),
  "R4sR":("Modifier", "Stroke/hemorrhage <=14 d + stroke-related procedure", "1", "Neuro/vascular team + MDT: very recent event, urgent review"),
  "R1c": ("Biomarker", "Troponin elevated + elevated-risk surgery (intraperitoneal/intrathoracic/vascular)", "1", "Urgent cardiology + MDT before surgery"),
@@ -100,7 +100,7 @@ R = {
  "B2":  ("Biomarker", "BNP/NT-proBNP normal", "2a", "Proceed to surgery"),
  "ECG": ("Testing", "Established CVD -> 12-lead ECG reasonable", "2a", "12-lead ECG"),
  "P1":  ("Pulmonary", "Chronic lung disease / lung cancer / lung resection (outside ACC/AHA)", "-", "Pulmonary optimization pathway (PFTs/ABG as indicated)"),
- "MS":  ("Stage 1", "Model safety-net flag only, no coded CV finding", "-", "Clinician confirms: possible undercoded disease"),
+ "MS":  ("Stage 1", "Model safety-net flag only, no coded CV finding", "-", "Preanesthesia clinician review to resolve screening flag before elective surgery; tests or specialty referral only if indicated"),
 }
 
 # ============================================================================
@@ -179,11 +179,15 @@ def triage(f: Facts) -> Result:
         # an open action item (pulmonary pathway / unconfirmed arrhythmia) can never be GREEN
         if track == Track.GREEN and priority == "routine" and (pulm_flag or any(x.startswith(("Y0:", "R4s:")) for x in audit)):
             track = Track.YELLOW
+        if track == Track.GREEN and not priority.startswith("EMERGENCY") and (conf or gaps):
+            track = Track.YELLOW
+            dest.append("Preanesthesia review to resolve outstanding confirmation or data gaps")
         if any(x.startswith(("R1b:", "R4t:")) for x in audit) and track in (Track.GREEN, Track.YELLOW) and not priority.startswith("EMERGENCY"):
             track, priority, conf = Track.YELLOW, "high", True
         d = list(dict.fromkeys(dest))
         if track in (Track.YELLOW, Track.RED):  # an open action item -> do not also say "proceed"
-            d = [x for x in d if x != R["E0"][3]] or d
+            d = [x for x in d if x not in {R["E0"][3], R["N1"][3]}]
+            recs[:] = [x for x in recs if x not in {rec("E0"), rec("N1"), rec("B2")} ]
         return Result(op_id=f.op_id, track=track, priority=priority, destination=d,
                       recommendations=list(dict.fromkeys(recs)), red_flags=red, modifiers=mods, rcri=rcri,
                       rcri_items=list(items), risk_category=cat, biomarker_status=bio, pulmonary_flag=pulm_flag,
@@ -208,8 +212,7 @@ def triage(f: Facts) -> Result:
             return out(Track.GREEN, "EMERGENCY - alerts: none")
         if f.stage1_route == "MODEL_SAFETY_NET":
             fire("MS", f"p={f.p_oof:.2f}"); recs.append(rec("MS")); dest.append(R["MS"][3])
-            fire("N1"); dest.append(R["N1"][3])
-            return out(Track.GREEN, "routine", conf=True)
+            return out(Track.YELLOW, "standard", conf=True)
         fire("N1"); dest.append(R["N1"][3])
         return out(Track.GREEN, "routine")
 
@@ -263,8 +266,8 @@ def triage(f: Facts) -> Result:
 
     # --- LOCAL R4L: low-risk procedure exception (ACS/MI and stroke only; never arrest/arrhythmia/HF)
     lr = low_risk_procedure(f.pcs)
-    exc_ok = {"ACS", "Recent stroke/TIA"}
-    if red and lr and CFG["low_risk_exception_track"] and set(red) <= exc_ok:
+    exc_ok = {"Recent stroke/TIA"}  # active ACS must never be bypassed by this exception
+    if red and lr and CFG["low_risk_exception_track"] and set(red) <= exc_ok and not has(f.dx_30d, "I20"):
         fire("R4L", f"{lr} | conditions={red}"); recs.append(rec("R4L")); dest.append(R["R4L"][3])
         track = Track.GREEN if CFG["low_risk_exception_track"] == "GREEN" else Track.YELLOW
         return out(track, "routine" if track == Track.GREEN else "standard", conf=True)
@@ -343,7 +346,12 @@ def main():
     lab["kind"] = None
     for k, rx in LAB.items(): lab.loc[lab.kind.isna() & lab.item.str.contains(rx, regex=True), "kind"] = k
 
-    has_time = "chart_time" in dx and "orin_time" in ops
+    if "orin_time" not in ops or ops.orin_time.isna().any():
+        raise ValueError("Missing OR-entry cutoff: triage aborted")
+    for name, table in (("diagnoses", dx), ("labs", lab), ("medications", med)):
+        if "chart_time" not in table or table.chart_time.isna().any():
+            raise ValueError(f"Missing timestamps in {name}: all-time fallback prohibited")
+    has_time = True
     gdx, glab, gmed = dx.groupby("subject_id"), lab.dropna(subset=["kind", "value"]).groupby("subject_id"), med.groupby("subject_id")
     def sub(g, sid):
         try: return g.get_group(sid)
@@ -354,8 +362,8 @@ def main():
         t0 = getattr(o, "orin_time", np.nan)
         def win(df, days):
             if df is None: return df
-            if not has_time or pd.isna(t0): return df if days is None else df.iloc[0:0]
-            m = df.chart_time <= t0
+            if pd.isna(t0): raise ValueError("Missing triage cutoff")
+            m = df.chart_time < t0
             if days is not None: m &= df.chart_time >= t0 - days * DAY
             return df[m]
         d_all, l_all, m_all = sub(gdx, o.subject_id), sub(glab, o.subject_id), sub(gmed, o.subject_id)
@@ -382,6 +390,8 @@ def main():
             errors += 1
             if errors <= 5: print(f"VALIDATION ERROR op_id={o.op_id}: {e}")
 
+    if errors:
+        raise ValueError(f"{errors} records failed validation; no partial triage output written")
     df = pd.DataFrame([r.model_dump() for r in results])
     df["track"] = df.track.map(lambda t: t.value if hasattr(t, "value") else t)
     for c in ["destination", "recommendations", "red_flags", "modifiers", "rcri_items", "data_gaps", "audit"]:
